@@ -2,6 +2,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::{RequestBuilder, Response};
 use serde_json::Value;
 
 use falcon_jsonapi::paths;
@@ -18,11 +19,21 @@ use super::traits::JsonApiClient;
 pub struct ApiClient {
     http: reqwest::Client,
     api_endpoint: String,
-    api_token: String,
+    /// `None` for the public endpoints a caller reaches before it holds a token.
+    api_token: Option<String>,
 }
 
 impl ApiClient {
     pub fn new(api_endpoint: String, api_token: String, timeout: Duration) -> Self {
+        Self::build(api_endpoint, Some(api_token), timeout)
+    }
+
+    /// A client that sends no `Authorization` header, for public endpoints.
+    pub fn unauthenticated(api_endpoint: String, timeout: Duration) -> Self {
+        Self::build(api_endpoint, None, timeout)
+    }
+
+    fn build(api_endpoint: String, api_token: Option<String>, timeout: Duration) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .timeout(timeout)
@@ -33,75 +44,62 @@ impl ApiClient {
         }
     }
 
+    /// POST and return the raw response, for callers that interpret non-2xx
+    /// statuses themselves (polling endpoints answering with `meta.code`,
+    /// `Retry-After`, and the like).
+    pub async fn post_response(&self, path: &str, body: Value) -> Result<Response, ApiClientError> {
+        Ok(self
+            .authorized(self.http.post(self.url(path)))
+            .header(CONTENT_TYPE, JSONAPI_CONTENT_TYPE)
+            .header(ACCEPT, JSONAPI_CONTENT_TYPE)
+            .json(&body)
+            .send()
+            .await?)
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.api_endpoint, path)
     }
 
-    fn auth_header(&self) -> String {
-        format!("Bearer {}", self.api_token)
+    fn authorized(&self, request: RequestBuilder) -> RequestBuilder {
+        match &self.api_token {
+            Some(token) => request.header(AUTHORIZATION, format!("Bearer {token}")),
+            None => request,
+        }
     }
 
     async fn do_get(&self, url: String) -> Result<Value, ApiClientError> {
         let resp = self
-            .http
-            .get(&url)
-            .header(AUTHORIZATION, self.auth_header())
+            .authorized(self.http.get(&url))
             .header(ACCEPT, JSONAPI_CONTENT_TYPE)
             .send()
             .await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            Err(ApiClientError::Api(status, body))
-        }
+        json_or_error(resp).await
     }
 
     async fn do_post(&self, url: String, body: Value) -> Result<Value, ApiClientError> {
         let resp = self
-            .http
-            .post(&url)
-            .header(AUTHORIZATION, self.auth_header())
+            .authorized(self.http.post(&url))
             .header(CONTENT_TYPE, JSONAPI_CONTENT_TYPE)
             .json(&body)
             .send()
             .await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            Err(ApiClientError::Api(status, body))
-        }
+        json_or_error(resp).await
     }
 
     async fn do_patch(&self, url: String, body: Value) -> Result<Value, ApiClientError> {
         let resp = self
-            .http
-            .patch(&url)
-            .header(AUTHORIZATION, self.auth_header())
+            .authorized(self.http.patch(&url))
             .header(CONTENT_TYPE, JSONAPI_CONTENT_TYPE)
             .json(&body)
             .send()
             .await?;
-
-        if resp.status().is_success() {
-            Ok(resp.json().await?)
-        } else {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            Err(ApiClientError::Api(status, body))
-        }
+        json_or_error(resp).await
     }
 
     async fn do_delete(&self, url: String) -> Result<bool, ApiClientError> {
         let resp = self
-            .http
-            .delete(&url)
-            .header(AUTHORIZATION, self.auth_header())
+            .authorized(self.http.delete(&url))
             .header(ACCEPT, JSONAPI_CONTENT_TYPE)
             .send()
             .await?;
@@ -109,12 +107,23 @@ impl ApiClient {
         match resp.status().as_u16() {
             204 => Ok(true),
             404 => Ok(false),
-            status => {
-                let body = resp.text().await.unwrap_or_default();
-                Err(ApiClientError::Api(status, body))
-            }
+            _ => Err(api_error(resp).await),
         }
     }
+}
+
+async fn json_or_error(resp: Response) -> Result<Value, ApiClientError> {
+    if resp.status().is_success() {
+        Ok(resp.json().await?)
+    } else {
+        Err(api_error(resp).await)
+    }
+}
+
+async fn api_error(resp: Response) -> ApiClientError {
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    ApiClientError::from_response(status, body)
 }
 
 impl JsonApiClient for ApiClient {
@@ -164,30 +173,13 @@ impl JsonApiClient for ApiClient {
         self.do_delete(url)
     }
 
-    fn post_to_path(
-        &self,
-        path: &str,
-        body: Value,
-    ) -> impl Future<Output = Result<(u16, Value), ApiClientError>> + Send {
-        let url = self.url(path);
-        async move {
-            let resp = self
-                .http
-                .post(&url)
-                .header(AUTHORIZATION, self.auth_header())
-                .header(CONTENT_TYPE, JSONAPI_CONTENT_TYPE)
-                .json(&body)
-                .send()
-                .await?;
-
-            if resp.status().is_success() {
-                let status = resp.status().as_u16();
-                Ok((status, resp.json().await?))
-            } else {
-                let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                Err(ApiClientError::Api(status, body))
-            }
+    async fn post_to_path(&self, path: &str, body: Value) -> Result<(u16, Value), ApiClientError> {
+        let resp = self.post_response(path, body).await?;
+        if resp.status().is_success() {
+            let status = resp.status().as_u16();
+            Ok((status, resp.json().await?))
+        } else {
+            Err(api_error(resp).await)
         }
     }
 }

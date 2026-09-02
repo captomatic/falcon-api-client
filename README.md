@@ -8,11 +8,16 @@ the standard resource operations — get, list, create, patch, delete — plus `
 endpoints that don't follow the `data` wrapper. All operations are exposed through the
 `JsonApiClient` trait, so tests can substitute an in-process adapter for a real server.
 
+`ApiClient::unauthenticated` builds a client for public endpoints, and `post_response` returns the
+raw `reqwest::Response` for callers that interpret non-2xx statuses themselves. A non-2xx response
+becomes `ApiClientError::Api(status, detail)`, where `detail` is the server's JSON:API `detail` when
+it sent one, so `Display` reads as the server worded it.
+
 ## Usage
 
 ```toml
 [dependencies]
-falcon-api-client = { git = "https://github.com/captomatic/falcon-api-client", tag = "v1.0.0" }
+falcon-api-client = { git = "https://github.com/captomatic/falcon-api-client", tag = "v1.1.0" }
 ```
 
 ```rust
