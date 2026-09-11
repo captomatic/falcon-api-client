@@ -20,10 +20,23 @@ impl ApiClientError {
     }
 }
 
+/// reqwest renders a timeout, a refused connection and a reset one as the same
+/// string; only the source chain says which.
+pub fn describe_with_causes(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
+
 impl std::fmt::Display for ApiClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Http(e) => write!(f, "HTTP error: {}", e),
+            Self::Http(e) => write!(f, "HTTP error: {}", describe_with_causes(e)),
             Self::Api(status, detail) => write!(f, "API error {}: {}", status, detail),
         }
     }
